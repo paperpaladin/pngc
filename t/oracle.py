@@ -16,6 +16,8 @@ cancel out: it would show up as a mismatch.
 	mkfuzz DIR F    truncations and single-byte mutations of F
 	mkseq DIR       chunk-structure errors PngSuite does not cover
 	cmp8 A B        compare two PAM files, truncating 16-bit samples to 8
+	cmp16 A B       compare two PAM files sample by sample, all 16 bits
+	list16 DIR      print "NAME SAMPLES" for each 16-bit file, depth from IHDR
 	pam RAW C D     expand raw samples to the RGBA payload we expect back
 """
 import os
@@ -73,6 +75,17 @@ def fail(msg):
     sys.exit(1)
 
 
+def refuse(msg):
+    """A limit of the oracle, not a disagreement about a pixel.
+
+    Exit 3 rather than 1, because the caller counts the two separately and
+    a refusal folded into a failure count is a wrong answer that was never
+    given. The number worth knowing is how many samples were actually
+    compared, and a refusal contributes none."""
+    print(msg)
+    sys.exit(3)
+
+
 def cmd_cmp8(a, b):
     """Compare our decode against libpng's, at 8 bits per sample.
 
@@ -97,6 +110,83 @@ def cmd_cmp8(a, b):
         i = next(i for i in range(len(pa)) if pa[i] != pb[i])
         fail("%d of %d samples differ, first at %d: %d vs %d"
              % (nd, len(pa), i, pa[i], pb[i]))
+
+
+def cmd_list16(d):
+    """Print "NAME SAMPLES" for every 16-bit file in a corpus directory.
+
+    The depth comes out of IHDR, not out of the filename. PngSuite's names
+    do encode the depth and this repository already trusts the naming
+    convention for which files are corrupt, but a count taken from the
+    header is a count that cannot be wrong about a file somebody adds, and
+    the point of the number is that the suite asserts it rather than
+    printing it.
+
+    SAMPLES is the RGBA output count, w * h * 4, which is what cmp16
+    compares: the suite adds these up and requires the total it actually
+    compared to equal it, so a comparison that silently stops after one
+    image cannot read as a pass.
+    """
+    chans = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".png") or name.startswith("x"):
+            continue
+        for t, body, _ in chunks(os.path.join(d, name)):
+            if t != b"IHDR":
+                continue
+            w, h, depth, colour = struct.unpack(">IIBB", body[:10])
+            if depth == 16 and colour in chans:
+                print(name[:-4], w * h * 4)
+            break
+
+
+def cmd_cmp16(a, b):
+    """Compare two PAM files sample by sample, as exact 16-bit values.
+
+    Not cmp8 with a bigger number. Three things are deliberate:
+
+    Nothing is normalised and nothing is scaled. The samples are compared
+    as the integers the files store, because a 16-bit sample is not an
+    8-bit one stretched and any mapping applied before the comparison is a
+    mapping that can absorb a disagreement.
+
+    An 8-bit input is REFUSED, not promoted. The common way a 16-bit
+    reader is wrong is that it quietly truncates to 8 bits, and a
+    truncated sample still carries the correct high byte -- so widening
+    one side back to 16 bits makes a broken oracle agree with everybody
+    to within a rounding error. The limit is reported; the comparison is
+    not made.
+
+    The count is per sample, not per image. A whole-image verdict over
+    32x32 RGBA is one answer about 4096 samples, and one answer about a
+    megabyte cannot see a defect in one byte of it.
+    """
+    wa, ha, mva, da, pa = readpam(a)
+    wb, hb, mvb, db, pb = readpam(b)
+    if (wa, ha) != (wb, hb):
+        fail("size %dx%d vs %dx%d" % (wa, ha, wb, hb))
+    if da != 4 or db != 4:
+        fail("expected 4 channels, got %d and %d" % (da, db))
+    if mva != 65535:
+        refuse("%s is maxval %d, so it carries 8 bits" % (a, mva))
+    if mvb != 65535:
+        refuse("%s is maxval %d, so it carries 8 bits" % (b, mvb))
+    n = wa * ha * 4
+    if len(pa) != n * 2 or len(pb) != n * 2:
+        fail("payload %d and %d bytes, want %d" % (len(pa), len(pb), n * 2))
+    # Big-endian, clause 7.1, which is also what PAM means by maxval 65535.
+    # A reader handing back host order is the other classic 16-bit defect,
+    # and unpacking explicitly here is what makes it visible rather than
+    # letting the platform decide.
+    sa = struct.unpack(">%dH" % n, pa)
+    sb = struct.unpack(">%dH" % n, pb)
+    nd = sum(1 for i in range(n) if sa[i] != sb[i])
+    if nd:
+        i = next(i for i in range(n) if sa[i] != sb[i])
+        px, ch = divmod(i, 4)
+        fail("%d of %d samples differ, first at pixel (%d,%d) channel %d: "
+             "%d vs %d" % (nd, n, px % wa, px // wa, ch, sa[i], sb[i]))
+    print(n)
 
 
 def cmd_pam(raw, colour, depth):
@@ -448,5 +538,6 @@ if __name__ == "__main__":
     {"idat": cmd_idat, "crc": cmd_crc, "mkfilt": cmd_mkfilt,
      "mkbad": cmd_mkbad, "dims": cmd_dims, "cmp8": cmd_cmp8,
      "mksplit": cmd_mksplit, "mkfuzz": cmd_mkfuzz,
-     "mkseq": cmd_mkseq, "pam": cmd_pam}[sys.argv[1]](
+     "mkseq": cmd_mkseq, "pam": cmd_pam, "cmp16": cmd_cmp16,
+     "list16": cmd_list16}[sys.argv[1]](
         *sys.argv[2:])

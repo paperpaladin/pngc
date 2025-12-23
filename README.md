@@ -1,7 +1,9 @@
 # pngc
 
-A PNG decoder in one C11 file, 908 lines, with **libpng as the only authority
-on what the pixels are**. No zlib, no libpng linked, no third-party code: the
+A PNG decoder in one C11 file, 908 lines, with **three unrelated decoders as
+the authority on what the pixels are**: libpng for all 162 files at 8 bits,
+and Go's `image/png` and Java's ImageIO for the full 16 bits of the 33
+sixteen-bit ones. No zlib, no libpng linked, no third-party code: the
 DEFLATE decoder is vendored from the sibling `../inflate` with attribution,
 and everything else is here.
 
@@ -15,17 +17,17 @@ gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -ffile-prefix-map=/home/x/projects/png
 t/run.sh ./pngc
 
 PngSuite (full): 162/162 valid decoded, 14/14 corrupt rejected
-74 passed, 0 failed
+77 passed, 0 failed
 ```
 
 ```
 $ make test-asan
 
 PngSuite (full): 162/162 valid decoded, 14/14 corrupt rejected
-74 passed, 0 failed
+77 passed, 0 failed
 ```
 
-18 seconds, 31 under the sanitizers.
+19 seconds, 32 under the sanitizers.
 
 Usage is a file or stdin, PAM on stdout:
 
@@ -50,15 +52,23 @@ it: a regression to 150 fails the suite.
 
 ```
 162/162  valid files decode
-162/162  of those agree with libpng, sample for sample
+162/162  of those agree with libpng, sample for sample, at 8 bits
+  33/33  of the 16-bit ones agree with Go's image/png, all 16 bits
+  33/33  of the 16-bit ones agree with Java's ImageIO, all 16 bits
  14/14   corrupt files rejected: exit 1, nothing on stdout, no crash
 ```
+
+The 33 is read out of IHDR by `t/oracle.py list16`, not typed in and not
+taken off the filenames, and 135168 samples is the total the two 16-bit
+comparisons each have to reach. Both counts are asserted. A corpus that went
+missing would otherwise compare nothing and score it as a pass, which is the
+shape of mistake this suite has already made once.
 
 The 14 are four bad signatures, two signatures mangled by CR/LF translation,
 two bad CRC-32s (one on IHDR, one on IDAT), one file with no IDAT at all, two
 undefined colour types and three illegal bit depths.
 
-## The oracle, and why there are five of them
+## The oracle, and why there are six of them
 
 A test you wrote, checking code you wrote, against a number you worked out
 yourself, proves that you were consistent. Every assertion here is a question
@@ -77,11 +87,47 @@ output is already checked against Python's zlib.
 
 Two things libpng settled that would otherwise have been my guesses. Its
 16-to-8 reduction here is `png_set_strip_16`, the high byte with no rounding
-(rounding instead disagrees on every one of the 24 16-bit files), and the
+(rounding instead disagrees on every one of the 33 16-bit files), and the
 sub-byte scaling is `v * 255 / max`, so a 4-bit `0xf` becomes `0xff` and not
 `0xf0`.
 
-2. PngSuite's own declared equalities. This is the check that catches an
+2. Go's `image/png` and Java's ImageIO, for all sixteen bits. libpng
+is reached through `gdk-pixbuf`, which hands back 8-bit pixels, so entry 1
+agrees about high bytes and says nothing about the other half of every
+16-bit sample. These two read the 33 16-bit files in the corpus and write
+the whole sample out, and the comparison is per sample against the exact
+integer, nothing scaled and nothing normalised.
+
+Both were picked on their ancestry. `go list -deps image/png` names only
+Go's own standard library, `compress/flate` included, so its DEFLATE is
+not zlib either and the built binary links nothing at all. Java's `PNGImageReader` is Java, filters and Adam7 and
+16-bit assembly in that one file, but `java.util.zip` goes through libz,
+which libpng also uses: it is independent after inflate and not before.
+Read off `/proc/self/maps` during a decode rather than assumed, and neither
+maps libpng. A third libpng wrapper would have been the same code answering
+twice, which is why `pnmtopng` and ImageMagick are not what this ended up
+using; neither is installed here anyway.
+
+Granularity is most of what makes this worth running. One low byte
+flipped in one sample of `basn6a16` is reported as "1 of 4096 samples
+differ, first at pixel (26,7) channel 0: 0 vs 1". The same pair through
+`cmp8`, which is how libpng is compared, exits 0 and says nothing. That
+one measurement is the whole gap this item closes.
+
+An oracle handing back 8 bits is refused and counted as a refusal, never
+widened back to 16 and compared. That is the specific way this check could
+have looked like it was working: a truncated sample keeps the correct high
+byte, so a broken 16-bit oracle agrees with everybody to within a rounding
+error. Refusals and disagreements are counted apart throughout.
+
+What the pair buys over the fixtures of item 16 was measured. The same
+misreading of the low byte was planted in `pngc.c` AND in
+`oracle.py`'s own expansion rule, the shared-error case the fixtures cannot
+see: the 48 rgba fixtures stayed green, libpng stayed green, and these two
+produced 56 failures. With `oracle.py` left honest the fixtures catch it in
+25, so the fixtures work and the hole is specifically the shared one.
+
+3. PngSuite's own declared equalities. This is the check that catches an
 Adam7 or filter bug which merely "produces an image". The corpus says certain
 files differ only in *how* the same pixels were written, so their output must
 be identical byte for byte: 46 groups of it:
@@ -103,13 +149,13 @@ And one inequality: `basn0g01` and `basn0g02` must not decode the same. A
 comparison harness that silently compares two empty files reports all 46 groups
 as passing, and that assertion is what proves they are looking at something.
 
-3. Python's zlib, for the DEFLATE half. `pngc -z` dumps the inflated IDAT
+4. Python's zlib, for the DEFLATE half. `pngc -z` dumps the inflated IDAT
 stream and it is compared against `zlib.decompress` for all 162 files, byte for
 byte. That splits the decoder in two: past this point a pixel bug cannot be a
 DEFLATE bug. `zlib.crc32` separately judges our chunk CRC-32, so the
 accept/reject score is not founded on a checksum that only agrees with itself.
 
-4. Forward filters, for the predictors. `t/oracle.py` *encodes* fixtures:
+5. Forward filters, for the predictors. `t/oracle.py` *encodes* fixtures:
 random scanlines filtered forwards using the spec's own formulation, while
 pngc reverses them. A shared misreading cannot cancel out across an
 encode/decode pair written as inverses of each other. 50 fixtures, every
@@ -119,7 +165,7 @@ more for Paeth alone: 257x257 of uniform random bytes and 128x128 drawn from
 `{0,1,2,126,127,128,129,254,255}`, greyscale depth 8 so that `bpp` is 1 and
 every pixel in the image is one more sample of the predictor. 82433 samples.
 
-5. Sanitizers and mutation. `make test-asan` reruns the identical suite
+6. Sanitizers and mutation. `make test-asan` reruns the identical suite
 under `-fsanitize=address,undefined`. Mutation testing judges the suite rather
 than the code, and is the only reason two of the holes below are closed.
 
@@ -264,15 +310,39 @@ Plainly, because a README that only lists successes is not finished.
 
 ## Where the tests are still weak
 
-- libpng cannot see the low byte of a 16-bit sample. `gdk-pixbuf` returns
-  8-bit pixels, so its agreement on the 24 16-bit files is agreement about
-  high bytes only. This was a hole the size of half the data, zeroing every
-  low byte of the output left all 71 checks green, and it is now covered by
-  Python-generated 16-bit fixtures compared against their expected expansion.
-  That closes it, but with *our* plumbing checked against *our* expansion
-  rule, not against a second implementation. A tool that emits 16-bit output
-  would be a real second opinion. Found by mutation, not by reading, which is
-  the honest summary of how much the suite proves on its own.
+- A planted over-read is invisible to the sanitizers, and there is no
+  gate for it. `slurp` reads the file into a `Buf` whose `bneed` doubles
+  from 65536 bytes, so a 176-byte PngSuite file sits in a 64 KiB
+  allocation and the 65360 bytes after it are live memory. Measured, not
+  reasoned about: a planted `in.p[in.n]`, one byte past the file's own
+  data, built with `-fsanitize=address,undefined`, decoded the image and
+  exited 0 with no diagnostic. The same read moved past `in.cap` is
+  reported as a `heap-buffer-overflow` immediately, so the sanitizer
+  works and the buffer is what is hiding the read. `idat`, `raw` and
+  `img` are the same `Buf` through the same `bneed`. Nothing is known to
+  be wrong here; what is known is that this suite could not tell. The
+  collection's other repositories answer this with a `realloc` down to
+  the exact length plus a `make overread` target that fails unless the
+  sanitizer reports a planted read. pngc has neither yet, and PLAN item
+  21 is it.
+- libpng cannot see the low byte of a 16-bit sample, and that is now
+  somebody else's problem to disagree with. `gdk-pixbuf` returns 8-bit
+  pixels, so entry 1's agreement on the 33 16-bit files is agreement about
+  high bytes only. This was a hole the size of half the data: zeroing every
+  low byte of the output left all 71 checks green. Item 16 covered it with
+  Python-generated fixtures compared against their expected expansion, which
+  closed it with *our* plumbing checked against *our* expansion rule, and
+  item 19 added the second implementations that rule never had. Go's
+  `image/png` and Java's ImageIO now agree on all 33 files and all 135168
+  samples, exactly, with zero refusals.
+
+  What remains weak is narrower than it was. These two agree with each
+  other and with us, so a defect all three share would still pass, and
+  the only candidate for that is the PNG specification being read the
+  same wrong way by three unrelated teams. The 8-bit corpus is still
+  judged by libpng alone: Go and Java are asked about the 33 16-bit
+  files only, because that is the gap, and pointing them at all 162
+  would be a different item.
 - The 14 corpus rejections do not assert their reason. The crafted files
   do; these only assert exit 1 and empty stdout. A guard firing for the wrong
   reason on a real corrupt file would pass unnoticed.
@@ -330,15 +400,19 @@ Each marked in the source with a `shortcut:` comment naming its ceiling.
 ```
 pngc.c        908 lines: chunk walker, CRC-32, IHDR, vendored DEFLATE +
               zlib framing, size guards, five filters, Adam7, RGBA, PAM
-Makefile      build, test, test-asan, clean
-t/run.sh      the suite: 74 checks, prints the PngSuite score
-t/oracle.py   zlib inflate, forward filters, and every fixture generator
+Makefile      build, test, test-asan, mutants, clean
+t/run.sh      the suite: 77 checks, prints the PngSuite score
+t/oracle.py   zlib inflate, forward filters, 16-bit sample comparison,
+              and every fixture generator
+t/png16.go    Go's image/png as a 16-bit oracle, run by t/run.sh
+t/Png16.java  Java's ImageIO as a second one, likewise
+t/mutants.sh  the ten planted defects: `make mutants`, not `make test`
 t/png/        54 PngSuite files for offline runs, with PROVENANCE
 ```
 
 ## A note on being wrong
 
-Four things in here were wrong and were caught by something other than me
+Five things in here were wrong and were caught by something other than me
 reading the code again.
 
 The harness found its own first bug before the decoder had any pixels in it.
@@ -361,10 +435,19 @@ stderr, and the guard it existed to protect could be deleted with the suite
 green, because a second guard with the same message caught the same file.
 
 And the 16-bit low bytes, above: 71 checks, two independent oracles, and half
-the sample data in 24 of the corpus files was never looked at by any of them.
+the sample data in 33 of the corpus files was never looked at by any of them.
+
+The count of those 33 files was wrong in this README three times over, as
+24, for as long as the sentence existed. It had never been measured. `24`
+is not the number of anything: the full corpus holds 33 valid files whose
+IHDR says depth 16, and the committed offline subset holds 8. `oracle.py
+list16` reads IHDR and the suite asserts what it returns, so the figure
+cannot drift again without something going red.
 
 ## License
 
-GPL-3. libpng is the oracle this is checked against and `gdk-pixbuf` is how it
-is reached. A reimplementation of a format has no business being less free
-than the tools that prove it right.
+GPL-3. libpng is the oracle this is checked against and `gdk-pixbuf` is how
+it is reached. Go's `image/png` (BSD-3) and Java's ImageIO (GPL-2 with the
+Classpath exception) are the 16-bit oracles and are run as external
+programs, so no code of theirs is here. A reimplementation of a format has
+no business being less free than the tools that prove it right.

@@ -37,22 +37,33 @@ Ranked by how little control I have over them, most independent first:
    non-interlaced PNG, and that is compared against our decode for all 162
    valid files. Other people's code, other people's reading of the spec. Where
    it disagrees with this code, this code is wrong.
-2. PngSuite's naming convention. Which of 176 files are valid and which
+2. Go's `image/png` and Java's ImageIO, for the full 16 bits. libpng
+   arrives through gdk-pixbuf, which returns 8-bit pixels, so oracle 1
+   judges high bytes and nothing else. These two read the 33 16-bit files
+   and are compared per sample on the exact integer. Chosen for not
+   sharing ancestry: `go list -deps image/png` is Go's standard library
+   alone, `compress/flate` rather than zlib, and the binary links nothing;
+   Java's `PNGImageReader` is Java, though `java.util.zip` is libz, so it
+   is unrelated to libpng after inflate and not before. Checked by reading
+   `/proc/self/maps` during a decode. An oracle that returns 8 bits is
+   refused and counted as a refusal, because a truncated sample keeps the
+   right high byte and would otherwise agree with everything.
+3. PngSuite's naming convention. Which of 176 files are valid and which
    are deliberately corrupt is Willem van Schaik's decision, and the corpus
    also declares which files must decode *identically* to each other,
    interlaced against not, one IDAT against nine, zlib level 0 against 9,
    bKGD/sPLT/hIST added to a file we already have.
-3. Python's `zlib`. Inflates the concatenated IDAT independently so the
+4. Python's `zlib`. Inflates the concatenated IDAT independently so the
    DEFLATE half can be compared byte for byte before filtering enters the
    picture, and `zlib.crc32` judges our chunk CRC-32.
-4. `t/oracle.py`'s forward filters. It *encodes* fixtures, running the
+5. `t/oracle.py`'s forward filters. It *encodes* fixtures, running the
    predictors in the opposite direction, so a shared misreading cannot cancel
    out across an encode/decode pair written as inverses.
-5. AddressSanitizer, UBSan, valgrind. Independent of my intent but not of
+6. AddressSanitizer, UBSan, valgrind. Independent of my intent but not of
    my inputs; they only see the paths something else drove them down.
-6. Mutation testing. Delete a check or flip a constant, confirm the suite
+7. Mutation testing. Delete a check or flip a constant, confirm the suite
    goes red. Judges the tests, not the code.
-7. Our own round trip: the matched-pair equalities where both sides are
+8. Our own round trip: the matched-pair equalities where both sides are
    ours. Weakest, kept because it catches regressions, never used to establish
    correctness.
 
@@ -148,32 +159,68 @@ Ranked by how little control I have over them, most independent first:
       16-bit low byte and byte order, the chunk CRC, the average filter's
       rounding direction, the up filter's row, and the sub-byte sample
       mask.
-- [ ] 19 an independent 16-bit pixel oracle
+- [x] 19 an independent 16-bit pixel oracle
       why: libpng's agreement on a 16-bit file is agreement about high bytes.
       Item 16 covers the low bytes with Python-generated fixtures, which is
       our own plumbing checked against our own expansion rule; a tool that
-      emits 16-bit output (`pnmtopng`, ImageMagick) would be a real
-      second opinion on the 24 16-bit files in the corpus.
+      emits 16-bit output would be a real second opinion on the 16-bit
+      files in the corpus.
+      done: two of them, `t/png16.go` and `t/Png16.java`, both run by
+      `t/run.sh` inside `make test`. Neither `pnmtopng` nor ImageMagick
+      is installed on this machine, and both would have been worth less
+      than what was used: Go's `image/png` depends on Go's standard
+      library alone, so its DEFLATE is not even zlib, and Java's
+      ImageIO shares libz with libpng and no PNG code. Pillow, netpbm
+      and ffmpeg are all absent too; the survey is in the README.
+      33 of 33 files and 135168 of 135168 samples agree exactly, with
+      zero refusals. Both counts come from IHDR through `oracle.py
+      list16` and are asserted, so a missing corpus fails by name
+      instead of comparing nothing and scoring it green. The
+      comparison is per sample on the exact 16-bit integer, never
+      scaled, and an 8-bit oracle is refused rather than widened,
+      since a truncated sample carries the correct high byte.
+      The item's value was measured, not argued. The same low-byte
+      misreading planted in `pngc.c` AND in `oracle.py`'s expansion
+      rule, which is the shared-error case item 16 cannot see by
+      construction, left the 48 rgba fixtures green and libpng green
+      and produced 56 failures here. With `oracle.py` honest the
+      fixtures catch the same defect in 25, so they do work and the
+      hole was exactly the shared one.
+      The corpus holds 33 such files and this plan and the README both
+      said 24. That number had never been measured.
 - [ ] 20 assert stderr content for the corpus rejections too
       why: the crafted files assert their exact rejection reason and the 14
       x*.png do not, so a guard firing for the wrong reason on a real corrupt
       file would pass unnoticed.
 
+- [ ] 21 trim the slurped buffer and add a `make overread` gate
+      why: `bneed` doubles from 65536, so a 176-byte PngSuite file sits in
+      a 64 KiB allocation and the 65360 bytes after it are live memory. A
+      planted read at `in.p[in.n]` under `-fsanitize=address,undefined`
+      decoded the image and exited 0 with no diagnostic; the same read past
+      `in.cap` is a `heap-buffer-overflow` at once, so the sanitizer is
+      fine and the buffer is what blinds it. `idat`, `raw` and `img` go
+      through the same `bneed`. Nothing is known to be wrong behind it,
+      which is the point: this suite could not have told. The pattern the
+      rest of the collection uses is a `realloc` to the exact length plus a
+      target that FAILS unless the sanitizer reports a planted read, with
+      an exit code the program cannot otherwise produce.
+
 ### Milestone 2: stop holding everything in memory
 
-- [ ] 21 inflate and unfilter one scanline at a time through a 32K window
+- [ ] 22 inflate and unfilter one scanline at a time through a 32K window
       why: four whole-image buffers are live at once, and that is what the 1 GiB
       ceiling is standing in for. A 2 GiB PNG is legal and does not work.
-- [ ] 22 write the PAM as rows are finished, not at the end
+- [ ] 23 write the PAM as rows are finished, not at the end
       why: halves the peak and is the only honest way to decode something
       larger than RAM. Non-interlaced only; Adam7 cannot stream by
       construction.
 
 ### Milestone 3: the chunks currently skipped
 
-- [ ] 23 validate ancillary chunk positions and lengths
+- [ ] 24 validate ancillary chunk positions and lengths
       why: `gAMA` after IDAT is accepted today. libpng does not reject it
       either, so this needs an oracle before it needs code.
-- [ ] 24 `-g` to apply gAMA, and sBIT-aware output
+- [ ] 25 `-g` to apply gAMA, and sBIT-aware output
       why: `g*.png` and `cs*.png` decode to the right samples and the wrong
       picture. That is a real limitation and it is currently only documented.

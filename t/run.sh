@@ -261,7 +261,100 @@ else
 	bad "gdk-pixbuf-thumbnailer missing: the pixel oracle did not run"
 fi
 
-# ------------------- 5. equalities the corpus itself declares, not me
+# ------------- 5. all sixteen bits, from two readers that are not libpng
+# libpng is reached here through gdk-pixbuf, which hands back 8-bit pixels,
+# so section 4 agrees about high bytes and knows nothing about the other
+# half of every 16-bit sample. Item 16 covered the low bytes with fixtures
+# Python generated, which is our plumbing against our own expansion rule.
+# This is the second opinion that rule never had.
+#
+# Two readers, deliberately not a second libpng wrapper, since a wrapper
+# would be the same code answering twice:
+#
+#   Go's image/png.      `go list -deps image/png` names only Go's own
+#                        standard library, and compress/flate is Go's
+#                        DEFLATE rather than zlib. No libpng, no libz, and
+#                        the built binary links nothing. Fully unrelated.
+#   Java's ImageIO.      com.sun.imageio.plugins.png.PNGImageReader is
+#                        Java: filters, Adam7 and 16-bit assembly all in
+#                        that file. It inflates through java.util.zip,
+#                        which is libz, so it shares the DEFLATE half with
+#                        libpng and nothing after it. Measured by reading
+#                        /proc/self/maps during a decode: libz and libzip
+#                        mapped, no libpng.
+#
+# The comparison is per SAMPLE and the values are exact. Not scaled, not
+# normalised, not reduced to 8 bits: a 16-bit sample is not an 8-bit one
+# stretched, and the usual way a reader is wrong here is that it truncates,
+# which leaves every high byte right. cmp16 refuses an 8-bit input rather
+# than widening it, and refusals are counted apart from disagreements,
+# because an oracle that could not answer is not an oracle that agreed.
+#
+# The file and sample counts come from IHDR via `oracle.py list16` and are
+# asserted, not printed. Both must be non-zero: a corpus that went missing
+# would otherwise compare nothing and report it as a pass.
+python3 "$R/t/oracle.py" list16 "$S" > "$D/l16"
+n16=$(wc -l < "$D/l16")
+want16=$(awk '{s+=$2} END {print s+0}' "$D/l16")
+if [ "$n16" -gt 0 ] && [ "$want16" -gt 0 ]; then ok
+else bad "no 16-bit images in $S: the corpus is missing, nothing was compared"; fi
+
+# name command... -> writes $D/<oracle>/<base>.pam per file, one status line each
+mk16() {
+	o=$1; shift
+	mkdir -p "$D/$o"
+	"$@" "$D/$o" $(awk -v s="$S" '{print s "/" $1 ".png"}' "$D/l16") \
+		> "$D/$o.log" 2>&1
+}
+
+cmp16() {
+	o=$1
+	img=0; dis=0; ref=0; samp=0
+	while read -r b n; do
+		if ! grep -qxF "ok $b" "$D/$o.log"; then
+			ref=$((ref+1))
+			continue
+		fi
+		"$IN" "$S/$b.png" > "$D/ours16.pam" 2>/dev/null || {
+			bad "16-bit: $b decodes for $o and not for us"
+			continue
+		}
+		msg=$(python3 "$R/t/oracle.py" cmp16 "$D/ours16.pam" "$D/$o/$b.pam")
+		case $? in
+		0)	img=$((img+1)); samp=$((samp+msg)) ;;
+		3)	ref=$((ref+1)); printf 'SKIP %s refused %s: %s\n' "$o" "$b" "$msg" ;;
+		*)	dis=$((dis+1)); bad "$b: disagrees with $o: $msg" ;;
+		esac
+	done < "$D/l16"
+	# Refusals are reported and are not failures. Disagreements are
+	# failures. The two counts are separate on purpose.
+	[ "$ref" = 0 ] || printf '%s refused %s of %s 16-bit files\n' \
+		"$o" "$ref" "$n16"
+	if [ "$img" = "$n16" ] && [ "$samp" = "$want16" ]; then ok
+	else bad "$o agreed on $img of $n16 16-bit files and $samp of $want16 samples ($dis disagreed, $ref refused)"; fi
+}
+
+# Go. A build failure or a missing toolchain is a loud skip, not a pass:
+# libpng and the item-16 fixtures still run, so this is one oracle among
+# several, the case METHOD says to skip loudly rather than refuse over.
+if command -v go > /dev/null && go build -o "$D/png16" "$R/t/png16.go" 2>"$D/goerr"; then
+	mk16 go "$D/png16"
+	cmp16 go
+else
+	printf 'SKIP Go 16-bit oracle: %s\n' \
+		"$(command -v go > /dev/null && head -1 "$D/goerr" || echo 'go not installed')"
+fi
+
+if command -v javac > /dev/null && command -v java > /dev/null \
+   && javac -d "$D/cls" "$R/t/Png16.java" 2>"$D/javaerr"; then
+	mk16 java java -cp "$D/cls" Png16
+	cmp16 java
+else
+	printf 'SKIP Java 16-bit oracle: %s\n' \
+		"$(command -v javac > /dev/null && head -1 "$D/javaerr" || echo 'javac not installed')"
+fi
+
+# ------------------- 6. equalities the corpus itself declares, not me
 # The check that catches an Adam7 or filter bug which merely "produces an
 # image". PngSuite's naming convention says these files differ only in how the
 # same pixels were written, so their decoded output has to be identical --
@@ -332,7 +425,7 @@ else
 	ok
 fi
 
-# ------------------------- 6. IDAT chunk boundaries must mean nothing
+# ------------------------- 7. IDAT chunk boundaries must mean nothing
 # Clause 4.1.3 allows any number of IDAT chunks of any lengths, zero included,
 # and the zlib stream is their concatenation. A decoder that treats a chunk
 # boundary as a stream boundary -- or that stops at the first empty IDAT --
@@ -360,7 +453,7 @@ for src in basn6a08 basi3p04 basn0g16; do
 	else bad "$src: $nsp of 8 IDAT-split variants decoded"; fi
 done
 
-# ----------------------------- 7. nothing may crash, whatever the bytes
+# ----------------------------- 8. nothing may crash, whatever the bytes
 # Every truncation of a real PNG and 200 single-byte mutations of it. The
 # assertion is deliberately not "all rejected": it is exit 0 or exit 1 and
 # nothing else -- no signal, no sanitizer abort (which is why SANOPT sets
@@ -394,7 +487,7 @@ else bad "fuzz: $nfz of $ntry inputs handled cleanly"; fi
 if [ "$nacc" = 0 ]; then ok
 else bad "fuzz: $nacc corrupted inputs were accepted"; fi
 
-# ------------------- 8. the chunk rules PngSuite does not have a file for
+# ------------------- 9. the chunk rules PngSuite does not have a file for
 # PngSuite's x*.png cover bad signatures, bad CRCs, bad IHDR fields and a
 # missing IDAT. The rest of clause 4 and clause 11 has no file in the corpus,
 # so these are built here: duplicate and misordered IHDR, PLTE and tRNS, a
@@ -437,7 +530,7 @@ done
 if [ "$nseq" = "$nseqtry" ] && [ "$nseqtry" -ge 29 ]; then ok
 else bad "chunk rules: $nseq of $nseqtry"; fi
 
-# -------------------------------- 9. hostile headers must not be believed
+# -------------------------------- 10. hostile headers must not be believed
 # Width x height x bytes-per-pixel is the classic image-decoder overflow, and
 # a crafted IHDR is the whole attack: correct signature, correct CRCs, and
 # dimensions whose product does not fit the machine. These assert the exact
@@ -475,7 +568,7 @@ else
 	bad "hostile headers: $nbad cases, expected 6"
 fi
 
-# ----------------------------------------- 10. the interface it presents
+# ----------------------------------------- 11. the interface it presents
 # Cheap, and each one has been wrong in some program at some point.
 a=$("$IN" "$S/basn6a08.png" | md5sum)
 b=$("$IN" < "$S/basn6a08.png" | md5sum)
