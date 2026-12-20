@@ -188,23 +188,23 @@ Ranked by how little control I have over them, most independent first:
       hole was exactly the shared one.
       The corpus holds 33 such files and this plan and the README both
       said 24. That number had never been measured.
-- [ ] 20 assert stderr content for the corpus rejections too
+- [x] 20 assert stderr content for the corpus rejections too
       why: the crafted files assert their exact rejection reason and the 14
       x*.png do not, so a guard firing for the wrong reason on a real corrupt
       file would pass unnoticed.
-
-- [ ] 21 trim the slurped buffer and add a `make overread` gate
+      done: a table from file name to message, compared whole. Deleting the
+      colour type check, or the missing-IDAT check, left the old suite
+      fully green, because a later guard refused the same files. Both go
+      red by name now.
+- [x] 21 trim the slurped buffer and add a `make overread` gate
       why: `bneed` doubles from 65536, so a 176-byte PngSuite file sits in
       a 64 KiB allocation and the 65360 bytes after it are live memory. A
       planted read at `in.p[in.n]` under `-fsanitize=address,undefined`
-      decoded the image and exited 0 with no diagnostic; the same read past
-      `in.cap` is a `heap-buffer-overflow` at once, so the sanitizer is
-      fine and the buffer is what blinds it. `idat`, `raw` and `img` go
-      through the same `bneed`. Nothing is known to be wrong behind it,
-      which is the point: this suite could not have told. The pattern the
-      rest of the collection uses is a `realloc` to the exact length plus a
-      target that FAILS unless the sanitizer reports a planted read, with
-      an exit code the program cannot otherwise produce.
+      decoded the image and exited 0 with no diagnostic.
+      done: `btrim` on all four buffers, and one planted read per buffer,
+      built with the slack and without. Dropping any one of the four calls
+      fails the target and names the buffer. The suite is clean under the
+      sanitizers with the trim in, so nothing was hiding behind it.
 
 ### Milestone 2: stop holding everything in memory
 
