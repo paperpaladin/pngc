@@ -87,6 +87,23 @@ fi
 # ------------------------------------------------- 1. the corpus, scored
 nvalid=0
 ncorrupt=0
+nreason=0
+
+# What is wrong with each x file, in pngc's words. The faults themselves are
+# PngSuite's: its own index says xcs has the bad checksum, xd* the bad depth
+# and so on, so a file refused for something else means a guard is missing and
+# a later one happened to cover for it.
+reason() {
+	case $1 in
+	xs?n0g01|xcrn0g04|xlfn0g04) echo 'bad PNG signature' ;;
+	xhdn0g08|xcsn0g01) echo 'chunk CRC-32 mismatch' ;;
+	xc?n??08) echo 'undefined colour type' ;;
+	xd?n2c08) echo 'bit depth is not 1, 2, 4, 8 or 16' ;;
+	xdtn0g01) echo 'no IDAT' ;;
+	*) echo 'no reason listed for this file' ;;
+	esac
+}
+
 for f in "$S"/*.png; do
 	b=$(basename "$f" .png)
 	"$IN" "$f" > "$D/out" 2>"$D/err"
@@ -95,6 +112,11 @@ for f in "$S"/*.png; do
 	x*)	# must be rejected, exactly 1, and with nothing on stdout
 		if [ "$rc" = 1 ] && [ ! -s "$D/out" ]; then
 			ncorrupt=$((ncorrupt+1))
+			if [ "$(cat "$D/err")" = "pngc: $(reason "$b")" ]; then
+				nreason=$((nreason+1))
+			else
+				bad "$b: want '$(reason "$b")', got '$(cat "$D/err")'"
+			fi
 		elif [ "$rc" != 1 ] && [ "$rc" != 0 ]; then
 			bad "$b: exit $rc, not a clean rejection"
 		elif [ "$rc" = 1 ]; then
@@ -114,6 +136,8 @@ if [ "$nvalid" = "$WANT_VALID" ]; then ok
 else bad "decoded $nvalid valid files, expected $WANT_VALID"; fi
 if [ "$ncorrupt" = "$WANT_CORRUPT" ]; then ok
 else bad "rejected $ncorrupt corrupt files, expected $WANT_CORRUPT"; fi
+if [ "$nreason" = "$WANT_CORRUPT" ]; then ok
+else bad "$nreason corrupt files rejected for the right reason, expected $WANT_CORRUPT"; fi
 
 # ------------------------ 2. Python's zlib agrees with our inflate, exactly
 # Splits the decoder in half. If this passes, every later failure is in the
