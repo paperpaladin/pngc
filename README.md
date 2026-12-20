@@ -1,6 +1,6 @@
 # pngc
 
-A PNG decoder in one C11 file, 908 lines, with **three unrelated decoders as
+A PNG decoder in one C11 file, 943 lines, with **three unrelated decoders as
 the authority on what the pixels are**: libpng for all 162 files at 8 bits,
 and Go's `image/png` and Java's ImageIO for the full 16 bits of the 33
 sixteen-bit ones. No zlib, no libpng linked, no third-party code: the
@@ -17,14 +17,18 @@ gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -ffile-prefix-map=/home/x/projects/png
 t/run.sh ./pngc
 
 PngSuite (full): 162/162 valid decoded, 14/14 corrupt rejected
-77 passed, 0 failed
+78 passed, 0 failed
+[overread] file: invisible in the slack, reported once trimmed
+[overread] idat: invisible in the slack, reported once trimmed
+[overread] raw: invisible in the slack, reported once trimmed
+[overread] img: invisible in the slack, reported once trimmed
 ```
 
 ```
 $ make test-asan
 
 PngSuite (full): 162/162 valid decoded, 14/14 corrupt rejected
-77 passed, 0 failed
+78 passed, 0 failed
 ```
 
 19 seconds, 32 under the sanitizers.
@@ -66,7 +70,10 @@ shape of mistake this suite has already made once.
 
 The 14 are four bad signatures, two signatures mangled by CR/LF translation,
 two bad CRC-32s (one on IHDR, one on IDAT), one file with no IDAT at all, two
-undefined colour types and three illegal bit depths.
+undefined colour types and three illegal bit depths. Each is held to its own
+message. With the colour type check deleted, both of those files are still
+refused, one over its bit depth and one over the 1 GiB ceiling, and counting
+rejections alone could not tell.
 
 ## The oracle, and why there are six of them
 
@@ -310,21 +317,14 @@ Plainly, because a README that only lists successes is not finished.
 
 ## Where the tests are still weak
 
-- A planted over-read is invisible to the sanitizers, and there is no
-  gate for it. `slurp` reads the file into a `Buf` whose `bneed` doubles
-  from 65536 bytes, so a 176-byte PngSuite file sits in a 64 KiB
-  allocation and the 65360 bytes after it are live memory. Measured, not
-  reasoned about: a planted `in.p[in.n]`, one byte past the file's own
-  data, built with `-fsanitize=address,undefined`, decoded the image and
-  exited 0 with no diagnostic. The same read moved past `in.cap` is
-  reported as a `heap-buffer-overflow` immediately, so the sanitizer
-  works and the buffer is what is hiding the read. `idat`, `raw` and
-  `img` are the same `Buf` through the same `bneed`. Nothing is known to
-  be wrong here; what is known is that this suite could not tell. The
-  collection's other repositories answer this with a `realloc` down to
-  the exact length plus a `make overread` target that fails unless the
-  sanitizer reports a planted read. pngc has neither yet, and PLAN item
-  21 is it.
+- `make overread` covers four buffers and one image. The file, the
+  concatenated IDAT, the inflated stream and the unfiltered image all grow
+  through `bneed`, which rounds up from 64 KiB, so a read past the data used
+  to land in live memory and ASan said nothing. `btrim` now cuts each one to
+  its length when it stops growing, and the target plants a one-byte read
+  past each, requiring silence with the slack left on and exit 86 without
+  it. A read that stays inside a buffer but belongs to the wrong scanline is
+  still invisible to it. That is the pixel oracles' job.
 - libpng cannot see the low byte of a 16-bit sample, and that is now
   somebody else's problem to disagree with. `gdk-pixbuf` returns 8-bit
   pixels, so entry 1's agreement on the 33 16-bit files is agreement about
@@ -343,9 +343,6 @@ Plainly, because a README that only lists successes is not finished.
   judged by libpng alone: Go and Java are asked about the 33 16-bit
   files only, because that is the gap, and pointing them at all 162
   would be a different item.
-- The 14 corpus rejections do not assert their reason. The crafted files
-  do; these only assert exit 1 and empty stdout. A guard firing for the wrong
-  reason on a real corrupt file would pass unnoticed.
 - The mutation sweep is `make mutants` now, not something I typed. Ten
   defects, each planted into a copy of `pngc.c`, built, and run against
   the real suite, so a mutant is caught by whatever would catch it in
@@ -398,10 +395,10 @@ Each marked in the source with a `shortcut:` comment naming its ceiling.
 ## Files
 
 ```
-pngc.c        908 lines: chunk walker, CRC-32, IHDR, vendored DEFLATE +
+pngc.c        943 lines: chunk walker, CRC-32, IHDR, vendored DEFLATE +
               zlib framing, size guards, five filters, Adam7, RGBA, PAM
-Makefile      build, test, test-asan, mutants, clean
-t/run.sh      the suite: 77 checks, prints the PngSuite score
+Makefile      build, test, test-asan, overread, mutants, clean
+t/run.sh      the suite: 78 checks, prints the PngSuite score
 t/oracle.py   zlib inflate, forward filters, 16-bit sample comparison,
               and every fixture generator
 t/png16.go    Go's image/png as a 16-bit oracle, run by t/run.sh
