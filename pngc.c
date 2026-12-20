@@ -65,6 +65,31 @@ static void bwrite(Buf *b, const void *s, size_t n) {
 	b->n += n;
 }
 
+/* Give back what bneed rounded up, once a buffer has stopped growing. bneed
+ * starts at 64 KiB, so a read past the data in a 176-byte file lands in live
+ * memory and ASan has nothing to report. `make overread` is the witness that
+ * this is still called on all four buffers. */
+static void btrim(Buf *b) {
+#ifdef PNGC_LOOSE
+	(void)b;
+#else
+	uint8_t *q = realloc(b->p, b->n ? b->n : 1);
+	if (!q) return;
+	b->p = q;
+	b->cap = b->n ? b->n : 1;
+#endif
+}
+
+/* The planted reads for `make overread`, one past the data of buffer N, and
+ * never in a real build. PNGC_LOOSE leaves the buffers as bneed made them,
+ * which is the build that shows why btrim exists. */
+#ifdef PNGC_PLANT
+#define PLANT(id, b) do { if ((id) == PNGC_PLANT) \
+	fprintf(stderr, "pngc: planted read %02x\n", (b)->p[(b)->n]); } while (0)
+#else
+#define PLANT(id, b) ((void)0)
+#endif
+
 /* ----------------------------------------------------------------- crc32 */
 
 /* The same polynomial gzip and zlib use; PNG specifies it in clause 3.4.
@@ -652,6 +677,8 @@ static const char *unfilter_all(const Png *im, const Buf *raw, Buf *out) {
 		out->n += rb * (size_t)ph;
 		src += (rb + 1) * (size_t)ph;
 	}
+	btrim(out);
+	PLANT(4, out);
 	return NULL;
 }
 
@@ -822,6 +849,7 @@ static Buf slurp(const char *path) {
 	}
 	if (ferror(f)) die("read error");
 	if (path) fclose(f);
+	btrim(&b);
 	return b;
 }
 
@@ -842,6 +870,7 @@ int main(int argc, char **argv) {
 	}
 
 	Buf in = slurp(path);
+	PLANT(1, &in);
 	Png im;
 	memset(&im, 0, sizeof im);
 	Buf raw = {0, 0, 0};
@@ -850,7 +879,11 @@ int main(int argc, char **argv) {
 	const char *e = walk(in.p, in.n, &im);
 	if (!e) e = expected_raw(&im, &want);
 	if (!e) e = image_bytes(&im, &npix);
-	if (!e) e = zinflate(im.idat.p, im.idat.n, &raw);
+	if (!e) {
+		btrim(&im.idat);
+		PLANT(2, &im.idat);
+		e = zinflate(im.idat.p, im.idat.n, &raw);
+	}
 	/* The stream has to be exactly the right length. Too short and some
 	 * scanline is missing; too long and the file is not describing the image
 	 * its own header describes. Either way, guessing is how a decoder ends up
@@ -863,6 +896,8 @@ int main(int argc, char **argv) {
 		free(raw.p);
 		return 1;
 	}
+	btrim(&raw);
+	PLANT(3, &raw);
 	Buf img = {0, 0, 0};
 	if (rdump) {
 		/* Stage two, handed out before any colour conversion: the filters
